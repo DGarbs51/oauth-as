@@ -12,6 +12,25 @@ whatever version is current at each real crates.io release appear as published o
 
 ## [Unreleased]
 
+### Added
+
+- `ClientPolicy`, installed with `AuthorizationServer::with_client_policy`: a per-client answer to
+  two questions that were server-wide. `ClientPolicy::pkce` returns `PkcePolicy::Required` (the
+  default) or `PkcePolicy::Optional`, which lets a CONFIDENTIAL client omit PKCE under OAuth 2.1
+  section 7.5.1. A challenge that is sent must still be `S256` and is still verified, `plain` and a
+  challenge without a method are still refused, a `code_verifier` for a code issued without a
+  challenge is refused (RFC 9700 section 4.8.2), and the token endpoint asks the policy again.
+  `ClientPolicy::refresh_rotation` overrides `ServerConfig::refresh_rotation` for one client.
+  Both downgrades are ignored for public clients (OAuth 2.1 section 7.5.1, RFC 9700 section 2.2.2),
+  by this crate rather than by the host. No persisted record gains a member: a code issued without
+  PKCE carries an empty `code_challenge`.
+
+### Changed
+
+- A refresh token recorded as spent is detected as reuse, and revokes its family, even when the
+  rotation in force for its client is now `Reuse`. A server-wide `Reuse` writes no spent records,
+  so its behaviour is unchanged; the change matters only once rotation can differ per client.
+
 ## [1.1.0] - 2026-11-14
 
 ### Added

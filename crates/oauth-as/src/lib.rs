@@ -314,7 +314,10 @@ pub use cimd::{
     CimdError, CimdPolicy, ClientIdUrl, ValidatedClientIdDocument, MAX_CLIENT_ID_DOCUMENT_BYTES,
     MAX_CLIENT_ID_URL_BYTES,
 };
-pub use client::{Client, ClientAuth, ClientId, DynamicRegistration, SecretHash, SecretVerifier};
+pub use client::{
+    Client, ClientAuth, ClientId, ClientPolicy, DynamicRegistration, PkcePolicy, SecretHash,
+    SecretVerifier,
+};
 #[cfg(feature = "client-assertion")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client-assertion")))]
 pub use client_assertion::{
