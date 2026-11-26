@@ -317,17 +317,19 @@ fn under_issuer(issuer: &str, path: &str) -> String {
 /// halves of that matter: advertising a key set for an AS whose tokens are opaque points every
 /// resource server at keys that verify nothing, and signing without advertising leaves them no way
 /// to verify at all (RFC 9068 section 4 expects the key to be discoverable).
+///
+/// "Whether anything is signed" includes [`ServerConfig::resource_token_formats`]: a server that
+/// is opaque by default and signs for one resource still publishes keys, and that resource's
+/// server has to be able to find them.
 #[cfg(feature = "jwt")]
 fn advertised_jwks_uri(config: &ServerConfig) -> Option<String> {
-    match &config.access_token_format {
-        crate::jwt::AccessTokenFormat::Opaque => None,
-        // `JwtConfig::with_jwks_uri` is the specific statement, so it wins; the `jwks_uri` field
-        // remains the fallback for a host that configured it there before enabling signing.
-        crate::jwt::AccessTokenFormat::Jwt(jwt) => jwt
-            .jwks_uri()
-            .map(str::to_string)
-            .or_else(|| config.jwks_uri.clone()),
-    }
+    let mut signers = config.jwt_configs().peekable();
+    signers.peek()?;
+    // `JwtConfig::with_jwks_uri` is the specific statement, so it wins; the `jwks_uri` field
+    // remains the fallback for a host that configured it there before enabling signing.
+    signers
+        .find_map(|jwt| jwt.jwks_uri().map(str::to_string))
+        .or_else(|| config.jwks_uri.clone())
 }
 
 /// Without the `jwt` feature this crate signs nothing, so the only possible source is the host's

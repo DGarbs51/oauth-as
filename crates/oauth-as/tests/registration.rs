@@ -743,7 +743,10 @@ fn a_host_that_never_registers_anything_pays_one_pointer() {
                 + REFRESH_RETRY_WINDOW
                 + if cfg!(feature = "rar") { 24 } else { 0 }
                 + if cfg!(feature = "cimd") { 8 } else { 0 }
-                + if cfg!(feature = "jwt") { 8 } else { 0 },
+                + if cfg!(feature = "jwt") { 8 } else { 0 }
+                // `resource_token_formats`, the `jwt`-gated boxed slice `tests/allocation.rs`
+                // names `RESOURCE_TOKEN_FORMATS`; the argument and the measurement live there.
+                + if cfg!(feature = "jwt") { 16 } else { 0 },
         "ServerConfig grew past its size budget: {}",
         std::mem::size_of::<ServerConfig>()
     );

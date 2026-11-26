@@ -329,6 +329,34 @@ pub struct ServerConfig {
     /// record is still persisted, so introspection and revocation are unchanged.
     #[cfg(feature = "jwt")]
     pub access_token_format: AccessTokenFormat,
+    /// The access token format for particular RFC 8707 resources, overriding
+    /// [`ServerConfig::access_token_format`] for a token addressed to them. `None` (the default),
+    /// and any resource not listed, means the server-wide format.
+    ///
+    /// The case this exists for is one AS serving two kinds of resource: an API in the same
+    /// deployment, which can look a token up and is best served OPAQUE (nothing to read, and dead
+    /// the moment the AS forgets it), and a resource server in another service that has to
+    /// validate offline and needs an RFC 9068 JWT. A single server-wide format gives one of them
+    /// the wrong thing.
+    ///
+    /// A token is ONE string, so it has one format even when it names several resources (RFC 8707
+    /// section 2 allows that). The rule: the format every named resource maps to, where an
+    /// unlisted resource maps to the server-wide format; and when they do not all agree, the
+    /// server-wide format. Falling back rather than refusing keeps a request that was valid
+    /// before this field existed issuing exactly what it issued then, and taking either side's
+    /// choice would hand the other side a format it was configured not to receive. A token that
+    /// names no resource gets the server-wide format.
+    ///
+    /// The format is chosen per ISSUANCE from the resources that issuance is for, so a refresh
+    /// grant issues the same format its code grant did unless the request narrows the resources.
+    /// Every JWT signer listed here is held to the checks the server-wide one is (algorithm allow
+    /// list and provider support, at construction), and its keys are published by
+    /// [`crate::AuthorizationServer::jwks`] and its `jwks_uri` advertised in RFC 8414 metadata.
+    ///
+    /// A boxed slice and a linear scan, as [`ServerConfig::resource_servers`] is, and for the same
+    /// reason: a deployment names a handful of resources, written once at construction.
+    #[cfg(feature = "jwt")]
+    pub resource_token_formats: Option<Box<[(String, AccessTokenFormat)]>>,
     /// Which asymmetric [`JwsAlg`](crate::jwt::JwsAlg) this server will VERIFY and ADVERTISE, on top
     /// of the per-client algorithm pinning every registration already carries. Defaults to
     /// [`AlgAllowList::all`](crate::jwt::AlgAllowList::all) (every wired algorithm —
@@ -965,6 +993,9 @@ impl ServerConfig {
             protected_resources: None,
             #[cfg(feature = "jwt")]
             access_token_format: AccessTokenFormat::Opaque,
+            // NONE: every resource gets `access_token_format`, which is today's behaviour.
+            #[cfg(feature = "jwt")]
+            resource_token_formats: None,
             // Every wired algorithm allowed: an existing deployment is unchanged.
             #[cfg(feature = "jwt")]
             jws_alg_allow_list: crate::jwt::AlgAllowList::all(),
@@ -993,6 +1024,45 @@ impl ServerConfig {
             assertion_audience: AssertionAudience::Rfc7523,
             user_code_length: MIN_USER_CODE_LENGTH,
         }
+    }
+
+    /// The access token format for a token addressed to `resource`. See
+    /// [`ServerConfig::resource_token_formats`] for the rule, which lives here and nowhere else.
+    #[cfg(feature = "jwt")]
+    pub(crate) fn access_token_format_for(&self, resource: &[String]) -> &AccessTokenFormat {
+        let (Some(table), [first, rest @ ..]) = (self.resource_token_formats.as_deref(), resource)
+        else {
+            return &self.access_token_format;
+        };
+        let format_of = |r: &String| {
+            table
+                .iter()
+                .find(|(named, _)| named == r)
+                .map_or(&self.access_token_format, |(_, format)| format)
+        };
+        let chosen = format_of(first);
+        if rest.iter().all(|r| format_of(r) == chosen) {
+            chosen
+        } else {
+            &self.access_token_format
+        }
+    }
+
+    /// Every JWT signer this configuration can issue with: the server-wide one first, then each
+    /// per-resource one in the order listed. Duplicates are NOT removed here; callers that publish
+    /// something remove them, since only they know what equality means for what they publish.
+    #[cfg(feature = "jwt")]
+    pub(crate) fn jwt_configs(&self) -> impl Iterator<Item = &crate::jwt::JwtConfig> {
+        std::iter::once(&self.access_token_format)
+            .chain(
+                self.resource_token_formats
+                    .iter()
+                    .flat_map(|table| table.iter().map(|(_, format)| format)),
+            )
+            .filter_map(|format| match format {
+                AccessTokenFormat::Opaque => None,
+                AccessTokenFormat::Jwt(jwt) => Some(&**jwt),
+            })
     }
 
     /// Set the refresh-token rotation policy (see [`RefreshRotation`]).
@@ -2051,8 +2121,10 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         crypto: std::sync::Arc<dyn CryptoProvider>,
     ) -> Result<Self, CryptoError> {
         crypto.validate()?;
+        // EVERY signer, the per-resource ones included: a signer this server cannot vouch for is a
+        // startup error, never a `server_error` on the first token for the resource that names it.
         #[cfg(feature = "jwt")]
-        if let crate::jwt::AccessTokenFormat::Jwt(jwt) = &config.access_token_format {
+        for jwt in config.jwt_configs() {
             let alg = jwt.algorithm();
             if crypto.verifier(alg).is_none() || !config.jws_alg_allow_list.is_allowed(alg) {
                 return Err(CryptoError::UnsupportedAlgorithm(alg.jose_name()));
@@ -2400,7 +2472,9 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         // `details` IS read) compiles that combination. CI caught it; local testing had not.
         #[cfg(not(feature = "rar"))]
         let _ = details;
-        let jwt = match &self.config.access_token_format {
+        // PER RESOURCE: the format for the resource set THIS token is for. See
+        // `ServerConfig::resource_token_formats`.
+        let jwt = match self.config.access_token_format_for(resource) {
             // `Err` is not a failure here: it is the OPAQUE arm, carrying the random string
             // through unchanged. Two arms of one `Result` rather than an `Option` plus a moved-out
             // `jti`, because the opaque path must not copy the string it already has.
@@ -2510,25 +2584,42 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
             })
     }
 
-    /// The RFC 7517 key set to serve at `jwks_uri`, or `None` when tokens are opaque. PUBLIC key
-    /// parameters only.
+    /// The RFC 7517 key set to serve at `jwks_uri`, or `None` when every token is opaque. PUBLIC
+    /// key parameters only.
+    ///
+    /// The keys of EVERY signer, the server-wide one first, then those named in
+    /// [`ServerConfig::resource_token_formats`]: a resource server is sent tokens signed by
+    /// whichever signer its resource names, and it can only find the key here. A key two
+    /// resources share is published once, since a duplicate `kid` makes RFC 7515 section 4.1.4
+    /// key selection ambiguous for no benefit.
     #[cfg(feature = "jwt")]
     pub fn jwks(&self) -> Option<Jwks> {
-        match &self.config.access_token_format {
-            AccessTokenFormat::Opaque => None,
-            AccessTokenFormat::Jwt(jwt) => Some(jwt.jwks()),
+        let mut signers = self.config.jwt_configs();
+        let mut set = signers.next()?.jwks();
+        // ONE signer, the only case before per-resource formats existed, returns its own key set
+        // untouched: `tests/allocation_paths.rs` bounds what building this document costs, and a
+        // merge that copies every key again would pay for a feature the deployment does not use.
+        for jwt in signers {
+            for key in jwt.jwks().keys {
+                if !set.keys.contains(&key) {
+                    set.keys.push(key);
+                }
+            }
         }
+        Some(set)
     }
 
     /// The configured `jwks_uri`, or `None`. An RFC 8414 metadata document must advertise
     /// `jwks_uri` exactly when this is `Some`: advertising a key set for an AS that signs nothing
     /// is a lie, and signing without advertising leaves resource servers unable to verify.
+    ///
+    /// With [`ServerConfig::resource_token_formats`], the first signer that names one, server-wide
+    /// first. RFC 8414 has room for ONE `jwks_uri`, and [`AuthorizationServer::jwks`] already
+    /// serves every signer's keys there, so signers naming different URIs is a host
+    /// configuration whose other URIs nothing advertises.
     #[cfg(feature = "jwt")]
     pub fn jwks_uri(&self) -> Option<&str> {
-        match &self.config.access_token_format {
-            AccessTokenFormat::Opaque => None,
-            AccessTokenFormat::Jwt(jwt) => jwt.jwks_uri(),
-        }
+        self.config.jwt_configs().find_map(|jwt| jwt.jwks_uri())
     }
 
     /// The configuration.
