@@ -15,7 +15,7 @@ use crate::authorization::{
     AuthorizationErrorRedirect, AuthorizationRequest, AuthorizationResponse, CodeChallengeMethod,
     ValidatedAuthorizationRequest,
 };
-use crate::client::{Client, ClientAuth, ClientId};
+use crate::client::{Client, ClientAuth, ClientId, PkcePolicy};
 #[cfg(feature = "client-assertion")]
 use crate::client_assertion::{verify_assertion_with_crypto, AudienceRule, CLIENT_ASSERTION_TYPE};
 use crate::crypto::{CryptoError, CryptoProvider};
@@ -2172,6 +2172,56 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
     ) -> Self {
         self.hooks.install_registration_policy(policy);
         self
+    }
+
+    /// Install the per-client policy: whether one client may omit PKCE, and whether one client's
+    /// refresh grants rotate. See [`crate::client::ClientPolicy`].
+    ///
+    /// Without one, every client gets what the server gives every client: PKCE required, and
+    /// [`ServerConfig::refresh_rotation`]. Both overrides are downgrades, honoured for
+    /// confidential clients only; this server ignores either one for a public client, so a policy
+    /// that answers for every client alike cannot take PKCE or rotation away from a client that
+    /// has nothing else protecting its codes and refresh tokens.
+    pub fn with_client_policy(mut self, policy: Box<dyn crate::client::ClientPolicy>) -> Self {
+        self.hooks.install_client_policy(policy);
+        self
+    }
+
+    /// Whether `client` may omit PKCE: only when it is CONFIDENTIAL and the host's policy says so.
+    ///
+    /// The confidential check is HERE, not left to the policy, because OAuth 2.1 section 7.5.1's
+    /// first condition is that the client is confidential and a public client has nothing else
+    /// binding a code to the instance that asked for it. One place answers this for both
+    /// endpoints, so the authorization request and the redemption cannot disagree about it.
+    fn pkce_optional(&self, client: &Client) -> bool {
+        client.auth.is_confidential()
+            && self
+                .hooks
+                .client_policy()
+                .is_some_and(|policy| policy.pkce(client) == PkcePolicy::Optional)
+    }
+
+    /// The refresh rotation for `client`: the host's per-client answer when it gave one, else
+    /// [`ServerConfig::refresh_rotation`].
+    ///
+    /// A per-client `Reuse` is honoured for a CONFIDENTIAL client only. RFC 9700 section 2.2.2:
+    /// "Refresh tokens for public clients MUST be sender-constrained or use refresh token
+    /// rotation", and a confidential client's refresh token is already bound to its authentication
+    /// (RFC 6749 section 6). The server-wide setting is NOT clamped the same way, because that
+    /// would change what an existing `Reuse` deployment does; it stays the deliberate FAPI 2.0
+    /// switch its own docs describe.
+    fn refresh_rotation_for(&self, client: &Client) -> RefreshRotation {
+        match self
+            .hooks
+            .client_policy()
+            .and_then(|policy| policy.refresh_rotation(client))
+        {
+            Some(RefreshRotation::Reuse) if !client.auth.is_confidential() => {
+                RefreshRotation::Rotate
+            }
+            Some(rotation) => rotation,
+            None => self.config.refresh_rotation,
+        }
     }
 
     /// Install the RFC 9101 request object verification keys: which public key, under which
@@ -4673,34 +4723,50 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
             ));
         }
 
-        // 4. PKCE. OAuth 2.1 requires it for every authorization code request. RFC 7636 section
-        //    4.3 defaults an absent code_challenge_method to `plain`, which this server does not
-        //    implement and does not advertise, so an absent method is refused rather than
-        //    silently downgraded.
-        match request.code_challenge_method.as_deref() {
-            Some("S256") => {}
-            None => {
+        // 4. PKCE. OAuth 2.1 requires it for every authorization code request, except under
+        //    section 7.5.1, which only a confidential client the host's `ClientPolicy` names can
+        //    use (see `pkce_optional`). RFC 7636 section 4.3 defaults an absent
+        //    code_challenge_method to `plain`, which this server does not implement and does not
+        //    advertise, so an absent method is refused rather than silently downgraded.
+        //
+        //    The exemption is for a request with NO PKCE parameter at all. A request that sends
+        //    either one has opted in and is held to the whole of it: a challenge without a method
+        //    is `plain` by section 4.3, and a method without a challenge is malformed, and reading
+        //    either as "no PKCE" would let a front-channel attacker who strips one parameter turn
+        //    PKCE off for that flow (RFC 9700 section 4.8). An EMPTY recorded challenge is how the
+        //    code says it was issued without one; the token endpoint reads it that way.
+        let code_challenge = if request.code_challenge.is_none()
+            && request.code_challenge_method.is_none()
+            && self.pkce_optional(&client)
+        {
+            ""
+        } else {
+            match request.code_challenge_method.as_deref() {
+                Some("S256") => {}
+                None => {
+                    return Err(redirect(
+                        ErrorCode::InvalidRequest,
+                        "code_challenge_method=S256 is required",
+                    ))
+                }
+                Some(_) => {
+                    return Err(redirect(
+                        ErrorCode::InvalidRequest,
+                        "only code_challenge_method=S256 is supported",
+                    ))
+                }
+            }
+            let code_challenge = request.code_challenge.as_deref().unwrap_or_default();
+            if !challenge_is_well_formed(code_challenge) {
+                // A malformed challenge can never match any verifier, so accepting it would issue a
+                // code that is guaranteed to fail redemption later, with a misleading error.
                 return Err(redirect(
                     ErrorCode::InvalidRequest,
-                    "code_challenge_method=S256 is required",
-                ))
+                    "code_challenge must be the base64url SHA-256 form of RFC 7636 section 4.2",
+                ));
             }
-            Some(_) => {
-                return Err(redirect(
-                    ErrorCode::InvalidRequest,
-                    "only code_challenge_method=S256 is supported",
-                ))
-            }
-        }
-        let code_challenge = request.code_challenge.as_deref().unwrap_or_default();
-        if !challenge_is_well_formed(code_challenge) {
-            // A malformed challenge can never match any verifier, so accepting it would issue a
-            // code that is guaranteed to fail redemption later, with a misleading error.
-            return Err(redirect(
-                ErrorCode::InvalidRequest,
-                "code_challenge must be the base64url SHA-256 form of RFC 7636 section 4.2",
-            ));
-        }
+            code_challenge
+        };
 
         // 5. Scope. RFC 6749 section 3.3: absent means the registered default, trimmed to what the
         // registration allows. See `granted_default_scope`, which is shared with `resolve_scope`
@@ -5278,7 +5344,19 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         // grant an attacker can finish, because section 7.1 puts the `code_challenge` in the
         // authorization request — browser history, `Referer`, proxy logs — and six characters is
         // not a search. Refusing costs a conforming client nothing.
+        //
+        // A code issued WITHOUT a challenge (an empty `code_challenge`, which only the section
+        // 7.5.1 exemption in `validate_authorization_request` produces) redeems only with NO
+        // verifier, and only while the client is still allowed to omit PKCE. A verifier here is
+        // the RFC 9700 section 4.8.2 downgrade signature: a token request containing a
+        // `code_verifier` is accepted only if a `code_challenge` was present in the authorization
+        // request. Asking the policy again, rather than trusting the code, keeps a client moved
+        // back to `Required` from redeeming what it minted before, and keeps a hand-built record
+        // with an empty challenge from ever redeeming for a public client.
         let verified = match (code_verifier, record.code_challenge_method) {
+            _ if record.code_challenge.is_empty() => {
+                code_verifier.is_none() && self.pkce_optional(&client)
+            }
             (Some(v), CodeChallengeMethod::S256) => {
                 crate::pkce::verifier_is_valid(v)
                     && crate::pkce::verify_s256_with_crypto(
@@ -5714,7 +5792,11 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         // this path because the default is `Rotate`. All the sender-binding and scope-ceiling
         // checks between here and issuance still run: `Reuse` gives up reuse DETECTION, not the
         // bindings that decide whether this presenter may redeem at all.
-        let reuse = self.config.refresh_rotation == RefreshRotation::Reuse;
+        //
+        // PER CLIENT since `ClientPolicy`: `refresh_rotation_for` is the server-wide setting unless
+        // the host's policy names this client, and a per-client `Reuse` is never honoured for a
+        // public client (RFC 9700 section 2.2.2).
+        let reuse = self.refresh_rotation_for(&client) == RefreshRotation::Reuse;
 
         // Retryable rotations keep the predecessor present and atomically replace
         // it with the completed response. Strict stores retain their take contract.
@@ -5773,11 +5855,16 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
         // one, so there is nothing to put back. When it fails there is, and that is the whole of
         // the paragraph below.
         //
-        // `Reuse` never enters this branch: it never writes a `Spent` record, so a live token
-        // re-presented reads as `Active` and mints again. That is the FAPI-2.0 posture and the
-        // whole point of the switch — reuse DETECTION is what is given up. See
-        // `RefreshRotation::Reuse`.
-        if !reuse && record.state == RefreshTokenState::Spent {
+        // `Reuse` never WRITES a `Spent` record, so a live token re-presented under it reads as
+        // `Active` and mints again. That is the FAPI-2.0 posture and the whole point of the switch:
+        // reuse DETECTION of live tokens is what is given up. But this branch is NOT skipped under
+        // `Reuse`, because rotation is now chosen per client and can change while a chain is live
+        // (`ClientPolicy::refresh_rotation`). A token that was rotated away while its client
+        // rotated is already evidence that two parties held it, and moving the client to `Reuse`
+        // afterwards must not turn that evidence back into a working credential. With a
+        // server-wide `Reuse` and no policy, no `Spent` record exists to reach here, so that
+        // posture is unchanged.
+        if record.state == RefreshTokenState::Spent {
             // THE STORE FAILING HERE MUST NOT PROPAGATE, and the reason is the same one the
             // authorization-code replay path states above: the wire cannot carry this news. The
             // answer to a reused refresh token is `invalid_grant` however badly the store is

@@ -525,6 +525,74 @@ impl Client {
     }
 }
 
+/// Whether one client must use PKCE (RFC 7636) on the authorization code grant. Returned by
+/// [`ClientPolicy::pkce`].
+///
+/// There is deliberately no third answer naming a method: `S256` is the only method this crate
+/// implements, under every policy, because OAuth 2.1 section 7.5.2 forbids `plain` outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PkcePolicy {
+    /// Every authorization request must carry an `S256` challenge, and every redemption the
+    /// matching verifier. The default, and what the server does with no policy installed.
+    Required,
+    /// A CONFIDENTIAL client may omit PKCE entirely, which OAuth 2.1 section 7.5.1 permits when
+    /// "there is reasonable assurance by the authorization server that the client implements the
+    /// OpenID Connect nonce mechanism properly", and which an OAuth 2.0 client written before
+    /// PKCE was common relies on. Returning this is the host asserting that assurance for this
+    /// client; this crate has no way to check it.
+    ///
+    /// What does NOT change: a challenge the client does send must still be `S256` and is still
+    /// verified at redemption, `plain` and a challenge without a method are still refused, and a
+    /// token request carrying a `code_verifier` for a code issued without a challenge is refused
+    /// (RFC 9700 section 4.8.2, the PKCE downgrade attack).
+    ///
+    /// IGNORED FOR A PUBLIC CLIENT, which reads as [`PkcePolicy::Required`]. Section 7.5.1's first
+    /// condition is that the client is confidential: a public client has nothing else that binds
+    /// a code to the instance that asked for it, so this crate enforces that rule itself rather
+    /// than trusting every host's policy to remember it.
+    Optional,
+}
+
+/// Per-client protocol policy, installed with
+/// [`AuthorizationServer::with_client_policy`](crate::AuthorizationServer::with_client_policy).
+///
+/// Every method has a default that is the server's ordinary behaviour, so a policy says only what
+/// it changes, and installing one that overrides nothing changes nothing. Each method is asked on
+/// every request it governs, with the registration as the store returned it, so a host that keeps
+/// a per-client "profile" next to its client records answers from that, and a change to it takes
+/// effect on the next request rather than at the next server restart.
+///
+/// Both answers are DOWNGRADES a host may grant one client, and both are honoured for
+/// CONFIDENTIAL clients only (see [`ClientAuth::is_confidential`]); asking for either on a public
+/// client is ignored. A host whose policy is wrong about which of its clients are public still
+/// cannot take PKCE or refresh rotation away from one.
+///
+/// Called synchronously, inline on the request path, for the reasons [`SecretVerifier`] states:
+/// do not block or panic here.
+pub trait ClientPolicy: Send + Sync {
+    /// Whether `client` must use PKCE. Asked at the authorization endpoint, and again at the token
+    /// endpoint for a code that was issued without a challenge, so a client moved back to
+    /// [`PkcePolicy::Required`] cannot redeem a code minted while it was not.
+    fn pkce(&self, client: &Client) -> PkcePolicy {
+        let _ = client;
+        PkcePolicy::Required
+    }
+
+    /// The refresh rotation for `client`'s refresh grants, or `None` (the default) for
+    /// [`ServerConfig::refresh_rotation`](crate::ServerConfig::refresh_rotation).
+    ///
+    /// [`RefreshRotation::Reuse`](crate::RefreshRotation::Reuse) here is honoured only for a
+    /// confidential client, whose refresh token RFC 6749 section 6 already binds to its
+    /// authentication; for a public client it reads as `Rotate`, because RFC 9700 section 2.2.2
+    /// requires a public client's refresh tokens to be sender-constrained or rotated.
+    /// [`RefreshRotation::Rotate`](crate::RefreshRotation::Rotate) is honoured for every client,
+    /// including on a server configured for `Reuse`.
+    fn refresh_rotation(&self, client: &Client) -> Option<crate::server::RefreshRotation> {
+        let _ = client;
+        None
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/client.rs"]
 mod tests;

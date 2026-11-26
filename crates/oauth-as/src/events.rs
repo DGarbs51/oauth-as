@@ -629,6 +629,7 @@ struct Installed {
     rate_limiter: Option<Box<dyn RateLimiter>>,
     secret_verifier: Option<Box<dyn SecretVerifier>>,
     registration_policy: Option<Box<dyn RegistrationPolicy>>,
+    client_policy: Option<Box<dyn crate::client::ClientPolicy>>,
     #[cfg(feature = "jar")]
     request_object_keys: Option<Box<dyn crate::par::RequestObjectKeys>>,
     /// The host's installed asymmetric verifiers, one slot per [`crate::jwt::JwsAlg`], for
@@ -689,6 +690,11 @@ impl Hooks {
     /// Install the RFC 7591 registration policy, replacing any previous one.
     pub(crate) fn install_registration_policy(&mut self, policy: Box<dyn RegistrationPolicy>) {
         self.installed().registration_policy = Some(policy);
+    }
+
+    /// Install the per-client policy, replacing any previous one.
+    pub(crate) fn install_client_policy(&mut self, policy: Box<dyn crate::client::ClientPolicy>) {
+        self.installed().client_policy = Some(policy);
     }
 
     /// Install the RFC 9101 request object verification keys, replacing any previous source.
@@ -794,6 +800,15 @@ impl Hooks {
     pub fn secret_verifier(&self) -> Option<&dyn SecretVerifier> {
         match &self.0 {
             Some(installed) => installed.secret_verifier.as_deref(),
+            None => None,
+        }
+    }
+
+    /// The installed per-client policy. `None` means every client gets the server's ordinary
+    /// behaviour, which is exactly what a policy that overrides nothing produces.
+    pub fn client_policy(&self) -> Option<&dyn crate::client::ClientPolicy> {
+        match &self.0 {
+            Some(installed) => installed.client_policy.as_deref(),
             None => None,
         }
     }

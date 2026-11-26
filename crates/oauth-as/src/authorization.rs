@@ -268,7 +268,9 @@ pub struct ValidatedAuthorizationRequest {
     pub scope: ScopeSet,
     /// The request's `state`, to be echoed on either outcome.
     pub state: Option<String>,
-    /// The PKCE challenge to record against the issued code.
+    /// The PKCE challenge to record against the issued code. EMPTY when, and only when, the
+    /// request carried no PKCE parameter and the client is a confidential client the host's
+    /// [`crate::client::ClientPolicy`] allows to omit it (OAuth 2.1 section 7.5.1).
     pub code_challenge: String,
     /// The PKCE method (only `S256`).
     pub code_challenge_method: CodeChallengeMethod,
@@ -731,6 +733,13 @@ pub struct AuthorizationCodeRecord {
     /// The authenticated resource owner.
     pub subject: String,
     /// The recorded PKCE challenge (RFC 7636 section 4.4).
+    ///
+    /// EMPTY means the code was issued without PKCE, which only a confidential client its
+    /// [`crate::client::ClientPolicy`] allows can do. No member is added for that: an empty string
+    /// is not a challenge any verifier hashes to, so a store, a record written before this
+    /// meaning existed, and a node that does not know it all read it the fail-closed way, and the
+    /// token endpoint redeems such a code only with NO `code_verifier` (RFC 9700 section 4.8.2) and
+    /// only while the policy still allows it.
     pub code_challenge: String,
     /// The recorded PKCE method.
     pub code_challenge_method: CodeChallengeMethod,
