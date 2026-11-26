@@ -24,6 +24,16 @@ whatever version is current at each real crates.io release appear as published o
   Both downgrades are ignored for public clients (OAuth 2.1 section 7.5.1, RFC 9700 section 2.2.2),
   by this crate rather than by the host. No persisted record gains a member: a code issued without
   PKCE carries an empty `code_challenge`.
+- `ServerConfig::resource_token_formats` (feature `jwt`): the access token format per RFC 8707
+  resource, overriding `ServerConfig::access_token_format` for tokens addressed to the listed
+  resources. A deployment can now issue opaque tokens for an API it can look tokens up for and
+  RFC 9068 JWTs for a resource server that validates offline, from one `AuthorizationServer`.
+  A token naming several resources gets their common format, or the server-wide one when they
+  disagree; a token naming none gets the server-wide one, so the default (`None`) changes nothing.
+  Every per-resource signer is validated at construction like the server-wide one,
+  `AuthorizationServer::jwks` publishes all their keys (each once), and `jwks_uri` and RFC 8414
+  metadata advertise a key set whenever any signer exists. `ServerConfig` and
+  `AuthorizationServer` grow by 16 bytes under `jwt`; `tests/allocation.rs` names the cost.
 
 ### Changed
 

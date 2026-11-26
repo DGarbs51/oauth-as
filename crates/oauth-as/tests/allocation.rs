@@ -859,6 +859,17 @@ fn core_public_types_stay_within_their_size_budget() {
     const JWS_ALG_ALLOW_LIST: usize = 8;
     #[cfg(not(feature = "jwt"))]
     const JWS_ALG_ALLOW_LIST: usize = 0;
+    // `ServerConfig::resource_token_formats`: `Option<Box<[(String, AccessTokenFormat)]>>`, a fat
+    // pointer, gated on `jwt`, and no allocation when unset. The SHAPE follows `RESOURCE_SERVERS`
+    // above for the same reason: a handful of resources, written once at construction and only
+    // ever scanned. What it buys is choosing opaque or RFC 9068 per resource instead of
+    // server-wide, which before this needed two `AuthorizationServer`s over one store and a router
+    // that peeked at the token request's form body. MEASURED on `--all-features`:
+    // AuthorizationServer 1120 -> 1136 bytes.
+    #[cfg(feature = "jwt")]
+    const RESOURCE_TOKEN_FORMATS: usize = 16;
+    #[cfg(not(feature = "jwt"))]
+    const RESOURCE_TOKEN_FORMATS: usize = 0;
     // `AuthorizationServer::dpop_verifiers_cache`: a `OnceLock<JwsVerifiers>`, gated on `dpop`. The
     // `JwsVerifiers` is `[Option<Arc<dyn>>; 4]` (64 bytes) plus the `OnceLock`'s own state word: 72
     // bytes, RESIDENT once per server (not per request). What it buys is one build of the DPoP
@@ -884,7 +895,8 @@ fn core_public_types_stay_within_their_size_budget() {
         + REFRESH_RETRY_WINDOW
         + JWS_ALG_ALLOW_LIST
         + DPOP_VERIFIERS_CACHE
-        + CRYPTO_PROVIDER;
+        + CRYPTO_PROVIDER
+        + RESOURCE_TOKEN_FORMATS;
     assert!(
         size_of::<AuthorizationServer<MemoryStorage>>() <= server_budget,
         "AuthorizationServer<MemoryStorage> grew past its size budget: {}",
@@ -896,7 +908,13 @@ fn core_public_types_stay_within_their_size_budget() {
     // MEASURED: 464 before that field, 488 as a `Vec`, 480 as a boxed slice.
     assert!(
         size_of::<ServerConfig>()
-            <= 448 + RESOURCE_SERVERS + RAR + CIMD + REFRESH_RETRY_WINDOW + JWS_ALG_ALLOW_LIST,
+            <= 448
+                + RESOURCE_SERVERS
+                + RAR
+                + CIMD
+                + REFRESH_RETRY_WINDOW
+                + JWS_ALG_ALLOW_LIST
+                + RESOURCE_TOKEN_FORMATS,
         "ServerConfig grew past its size budget: {}",
         size_of::<ServerConfig>()
     );
