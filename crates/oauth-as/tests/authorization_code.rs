@@ -275,6 +275,162 @@ async fn confidential_client_does_not_get_the_native_loopback_port_exception() {
     ));
 }
 
+/// The shape a real native client registers: Claude Code's Client ID Metadata Document lists
+/// `http://localhost/callback` and `http://127.0.0.1/callback` with NO port, then listens on
+/// whatever port the OS hands it. RFC 8252 section 7.3 says the port is chosen at request time, so
+/// a registration that omits it must still admit any port, and section 8.3 describes `localhost`
+/// as functioning the same way. The redirect is retained and redeems at the token endpoint.
+#[tokio::test]
+async fn public_loopback_redirect_registered_without_a_port_accepts_any_port() {
+    for (registered, requested) in [
+        (
+            "http://localhost/callback",
+            "http://localhost:52731/callback",
+        ),
+        (
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:52731/callback",
+        ),
+        ("http://[::1]/callback", "http://[::1]:52731/callback"),
+        // A registration that names a port still admits another one, now for `localhost` too.
+        (
+            "http://localhost:49152/callback?x=1",
+            "http://localhost:52731/callback?x=1",
+        ),
+        // And a request that omits the port is the same "any port" choice, made as port 80.
+        (
+            "http://localhost:49152/callback",
+            "http://localhost/callback",
+        ),
+    ] {
+        let mut client = public_client();
+        client.redirect_uris = vec![
+            "https://app.example/unrelated".to_owned(),
+            registered.to_owned(),
+        ];
+        let srv = server_with(ManualClock::at_epoch(), vec![client]).await;
+        let c = challenge();
+        let mut req = good_request(&c);
+        req.redirect_uri = Some(requested.into());
+        let validated = srv
+            .validate_authorization_request(&req)
+            .await
+            .unwrap_or_else(|e| panic!("registered {registered}, requested {requested}: {e:?}"));
+        assert_eq!(validated.redirect_uri, requested);
+
+        let response = srv
+            .issue_authorization_code(UserApproval::granted(&validated, "user-1"))
+            .await
+            .unwrap();
+        let issued = srv
+            .token(TokenRequest::AuthorizationCode {
+                client_id: ClientId::new("public-app"),
+                client_secret: None,
+                code: response.code,
+                redirect_uri: Some(requested.to_owned()),
+                code_verifier: Some(RFC7636_VERIFIER.to_owned()),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("redeeming for {requested}: {e:?}"));
+        assert!(!issued.access_token.is_empty());
+    }
+}
+
+/// The `localhost` exception is the PORT only. Every other way of reaching a different listener is
+/// still refused: a different loopback spelling than the one registered, a host that merely starts
+/// with `localhost`, userinfo that moves the real host after an `@`, another scheme, and any byte
+/// of path, query or fragment.
+#[tokio::test]
+async fn localhost_redirect_port_exception_keeps_every_other_byte_exact() {
+    let mut client = public_client();
+    client.redirect_uris = vec!["http://localhost/callback?x=1".into()];
+    let srv = server_with(ManualClock::at_epoch(), vec![client]).await;
+    let c = challenge();
+    for requested in [
+        "http://127.0.0.1:52731/callback?x=1",
+        "http://[::1]:52731/callback?x=1",
+        "http://LOCALHOST:52731/callback?x=1",
+        "http://localhost.attacker.example:52731/callback?x=1",
+        "http://localhost.:52731/callback?x=1",
+        "http://localhost@attacker.example/callback?x=1",
+        "http://localhost:52731@attacker.example/callback?x=1",
+        "https://localhost:52731/callback?x=1",
+        "http://localhost:52731/callback/?x=1",
+        "http://localhost:52731/other?x=1",
+        "http://localhost:52731/callback?x=2",
+        "http://localhost:52731/callback?x=1#fragment",
+        "http://localhost:0/callback?x=1",
+        "http://localhost:65536/callback?x=1",
+        "http://localhost:/callback?x=1",
+        "http://localhost:+80/callback?x=1",
+    ] {
+        let mut req = good_request(&c);
+        req.redirect_uri = Some(requested.into());
+        assert!(
+            matches!(
+                srv.validate_authorization_request(&req).await,
+                Err(AuthorizationError::Direct(_))
+            ),
+            "{requested}"
+        );
+    }
+}
+
+/// The port exception exists because a native app on the user's own machine cannot reserve a
+/// port in advance. A remote host has no such excuse, so a different port there is a different
+/// listener and the exact-match rule of OAuth 2.1 section 4.1.3 applies unchanged.
+#[tokio::test]
+async fn non_loopback_redirect_with_a_different_port_is_refused() {
+    for (registered, requested) in [
+        ("http://app.example:8080/cb", "http://app.example:9090/cb"),
+        ("http://app.example/cb", "http://app.example:9090/cb"),
+        ("https://app.example/cb", "https://app.example:8443/cb"),
+        ("http://127.0.0.2/cb", "http://127.0.0.2:9090/cb"),
+        (
+            "http://localhost.example/cb",
+            "http://localhost.example:9090/cb",
+        ),
+    ] {
+        let mut client = public_client();
+        client.redirect_uris = vec![registered.to_owned()];
+        let srv = server_with(ManualClock::at_epoch(), vec![client]).await;
+        let c = challenge();
+        let mut req = good_request(&c);
+        req.redirect_uri = Some(requested.into());
+        assert!(
+            matches!(
+                srv.validate_authorization_request(&req).await,
+                Err(AuthorizationError::Direct(_))
+            ),
+            "registered {registered}, requested {requested}"
+        );
+    }
+}
+
+/// RFC 8252 is the native-app BCP: the exception is for public clients, and a confidential client
+/// registering a portless loopback URI still gets exact matching.
+#[tokio::test]
+async fn confidential_client_does_not_get_the_portless_localhost_exception() {
+    for registered in ["http://localhost/callback", "http://127.0.0.1/callback"] {
+        let mut client = public_client();
+        client.auth = ClientAuth::ConfidentialSecret {
+            secret: "test-only-client-secret".into(),
+        };
+        client.redirect_uris = vec![registered.to_owned()];
+        let srv = server_with(ManualClock::at_epoch(), vec![client]).await;
+        let c = challenge();
+        let mut req = good_request(&c);
+        req.redirect_uri = Some(registered.replace("/callback", ":52731/callback").into());
+        assert!(
+            matches!(
+                srv.validate_authorization_request(&req).await,
+                Err(AuthorizationError::Direct(_))
+            ),
+            "{registered}"
+        );
+    }
+}
+
 /// With exactly one registered URI the request may omit it (RFC 6749 s3.1.2.3).
 #[tokio::test]
 async fn omitted_redirect_uri_uses_the_single_registration() {

@@ -43,24 +43,57 @@ use crate::token::{
     TokenType, TokenTypeHint,
 };
 
-/// RFC 8252 section 7.3 changes only the port of a public client's HTTP loopback-IP
-/// redirect. Both URIs must use the same literal IP, and every byte after the port must
-/// match. In particular, `localhost`, remote hosts, userinfo, fragments, paths and queries
-/// cannot use this exception.
+/// RFC 8252 section 7.3 changes only the port of a public client's HTTP loopback redirect:
+/// "the authorization server MUST allow any port to be specified at the time of the request".
+/// The registered and requested URIs must name the same loopback host, spelled the same way,
+/// and every byte after the port must match. Remote hosts, other spellings of a loopback host,
+/// userinfo, fragments, paths and queries cannot use this exception.
+///
+/// The PORT IS OPTIONAL ON BOTH SIDES. Section 7.3 says the port is chosen at request time, so a
+/// registration has nothing meaningful to say about it, and the native clients that matter most
+/// here register without one: Claude Code's Client ID Metadata Document lists
+/// `http://localhost/callback` and `http://127.0.0.1/callback` and then listens on whatever port
+/// the OS hands it. Requiring a port in the registration refused that client on every request, and
+/// the port it would have had to register is one it cannot know in advance.
+///
+/// LOCALHOST IS INCLUDED, AND THAT IS A TRADE-OFF. Section 8.3 calls `localhost` NOT
+/// RECOMMENDED, while also saying such redirects "function similarly to loopback IP redirects".
+/// Its reasons are all on the CLIENT's side: a client that binds `localhost` may listen on a
+/// non-loopback interface, and a host-name lookup on the user's device can be firewalled or
+/// misconfigured. None of them is a weakness in this comparison, which is a string match that
+/// never resolves anything. What `localhost` does add is that the user agent resolves the name,
+/// so a device whose resolver maps `localhost` somewhere other than loopback sends the code there.
+/// That is accepted here for three reasons. (1) The exception is for PUBLIC clients only, and this
+/// crate requires PKCE for every public client, so a code delivered to the wrong listener is
+/// useless without the verifier that never left the real client (RFC 7636 section 1, RFC 9700
+/// section 2.1.1). (2) The host spelling is still exact: a `localhost` registration admits only
+/// `localhost`, and a `127.0.0.1` registration never admits `localhost`, so this widens nothing
+/// for a client that followed section 8.3's advice. (3) Refusing it does not make deployed
+/// clients switch; it makes servers that need them carry this comparison in a fork, which is
+/// strictly worse. RFC 8252 section 8.3 and the OAuth 2.1 draft's loopback section both treat
+/// `localhost` as working, discouraged, and the client's choice to make.
 fn loopback_redirect_matches(registered: &str, requested: &str) -> bool {
     fn parts(uri: &str) -> Option<(&str, &str)> {
-        let (host, rest) = if let Some(rest) = uri.strip_prefix("http://127.0.0.1:") {
-            ("127.0.0.1", rest)
-        } else {
-            let rest = uri.strip_prefix("http://[::1]:")?;
-            ("[::1]", rest)
+        let rest = uri.strip_prefix("http://")?;
+        let host = ["127.0.0.1", "[::1]", "localhost"]
+            .into_iter()
+            .find(|host| rest.starts_with(host))?;
+        // Whatever follows the host must be a port, a path, a query or nothing. Anything else
+        // (`127.0.0.10`, `localhost.attacker.example`, `localhost@attacker.example`) is a
+        // different host that merely starts with a loopback spelling, and it falls back to exact
+        // comparison by not parsing here.
+        let rest = rest.get(host.len()..)?;
+        let suffix = match rest.strip_prefix(':') {
+            Some(port) => {
+                let digits = port.bytes().take_while(u8::is_ascii_digit).count();
+                let number = port.get(..digits)?.parse::<u16>().ok()?;
+                if number == 0 {
+                    return None;
+                }
+                port.get(digits..)?
+            }
+            None => rest,
         };
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let port = rest.get(..digits)?.parse::<u16>().ok()?;
-        if port == 0 {
-            return None;
-        }
-        let suffix = rest.get(digits..)?;
         if !(suffix.is_empty() || suffix.starts_with('/') || suffix.starts_with('?'))
             || suffix.contains('#')
         {
@@ -4555,8 +4588,10 @@ impl<S: Storage, C: Clock> AuthorizationServer<S, C> {
 
         // 2. The redirect URI. OAuth 2.1 section 4.1.3 requires exact string comparison,
         //    except that RFC 8252 section 7.3 requires an arbitrary request-time port for a
-        //    public native client's HTTP loopback IP redirect. The scheme, literal host, path
-        //    and query still match exactly; the requested URI is retained for code redemption.
+        //    public native client's HTTP loopback redirect (`127.0.0.1`, `[::1]`, or `localhost`,
+        //    with or without a registered port; see `loopback_redirect_matches` for why
+        //    `localhost` is included). The scheme, host spelling, path and query still match
+        //    exactly; the requested URI is retained for code redemption.
         //
         //    WHETHER IT WAS SENT is recorded as well as what it resolved to, because RFC 6749
         //    section 4.1.3 makes the token endpoint's copy of this parameter conditional on the

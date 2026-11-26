@@ -12,6 +12,17 @@ whatever version is current at each real crates.io release appear as published o
 
 ## [Unreleased]
 
+### Changed
+
+- RFC 8252 native-app redirects: a public client's HTTP loopback redirect now matches on any
+  request-time port when the registered URI has no port (section 7.3 makes the port a
+  request-time choice), and `localhost` gets the same port exception as `127.0.0.1` and `[::1]`.
+  Claude Code's Client ID Metadata Document registers `http://localhost/callback` and
+  `http://127.0.0.1/callback` and was refused on every request before this. The host spelling,
+  scheme, path and query still match exactly, a `127.0.0.1` registration never admits
+  `localhost`, and confidential clients keep exact matching. Section 8.3 calls `localhost` NOT
+  RECOMMENDED; the trade-off is argued on `loopback_redirect_matches` in `server.rs`.
+
 ## [1.1.0] - 2026-11-14
 
 ### Added
